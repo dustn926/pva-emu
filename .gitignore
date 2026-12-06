@@ -1,0 +1,25 @@
+# NVIDIA PVA SDK installer (proprietary; the Dockerfile downloads it from NVIDIA's public URL)
+downloads/
+
+# NVIDIA PVA SDK samples (LicenseRef-NvidiaProprietary) -- copy them out of the SDK instead
+work/sdk-samples/
+
+# third-party clone (use github.com/NVIDIA/pva-solutions)
+work/pva-solutions/
+
+# build trees and logs
+build_emu/
+*.log
+
+# generated models, compiler outputs, data and results (reproducible with the scripts)
+*.onnx
+*.ll
+*.s
+*.npy
+*.npz
+*.bin
+work/*/run/
+work/dit/excluded/
+.DS_Store
+__pycache__/
+*.mlir
