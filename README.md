@@ -1,4 +1,4 @@
-# PVA SDK 2.10 EMU on Apple Silicon Mac
+# PVA SDK 2.10 EMU
 
 x86_64 Ubuntu 22.04 Docker image (Rosetta) with PVA SDK 2.10.1 (NVVPU compiler + EMU), a minimal CUDA 12.6 toolkit,
 LLVM 17 and the ONNX quantization packages for PVA Solutions DLInference.
