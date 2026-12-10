@@ -25,3 +25,5 @@ work/dit/excluded/
 .DS_Store
 __pycache__/
 *.mlir
+*.pth
+work/vision/daisy.jpg

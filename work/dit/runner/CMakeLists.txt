@@ -2,13 +2,17 @@
 #   add_subdirectory(/work/dit/runner ${CMAKE_CURRENT_BINARY_DIR}/dit_runner)
 # Every <name>_processed.onnx in work/dit is compiled (pva-onnx-compiler + llc) into dit_runner as network <name>.
 # Re-run cmake after adding a model.
-# -DDIT_NETS="tiny_dit_n32;..." limits the build to those networks (each costs minutes under Rosetta).
+# -DDIT_NETS="tiny_dit_n32;swin_t;..." limits the build to those networks (looked up in work/dit, then work/vision).
 set(DIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(DIT_NETS "" CACHE STRING "networks to compile into dit_runner (empty = every *_processed.onnx)")
 if(DIT_NETS)
     set(_processed "")
-    foreach(n ${DIT_NETS})
-        list(APPEND _processed "${DIT_DIR}/${n}_processed.onnx")
+    foreach(n ${DIT_NETS})  # work/dit first, then work/vision (vision encoders)
+        if(EXISTS "${DIT_DIR}/${n}_processed.onnx")
+            list(APPEND _processed "${DIT_DIR}/${n}_processed.onnx")
+        else()
+            list(APPEND _processed "${DIT_DIR}/../vision/${n}_processed.onnx")
+        endif()
     endforeach()
 else()
     file(GLOB _processed "${DIT_DIR}/*_processed.onnx")

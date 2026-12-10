@@ -15,7 +15,8 @@ runtime, so VPU apps are cross-built in an x86 Docker image (Rosetta on Apple Si
   not in git). Also the source of the arm64 cuPVA 2.10 runtime that `work/orin.sh` deploys.
 - `work/orin.sh` — cross-build / deploy / run the VPU apps on the Orin.
 - `work/gemv`, `work/attn`, `work/lmdec` — hand-written VPU kernels (below). `work/dit` — ONNX-path models
-  (tiny DiT action expert, window TinyLM) run through PVA Solutions DLInference.
+  (tiny DiT action expert, window TinyLM) run through PVA Solutions DLInference. `work/vision` — vision encoder
+  (Swin-T) on the same path.
 
 ## Usage
 ```bash
@@ -181,7 +182,7 @@ VPU cycles per section at t=31 (`lmdec_prof`):
 Obvious next steps: several independent accumulator chains in `gemv_outer`, vectorized GELU (or a LUT /
 tanh form) and quantization, both VPUs, and re-measuring at MAXN (VPS clock uncapped).
 
-## ONNX path (`work/dit/`): tiny DiT and LM through PVA Solutions DLInference
+## ONNX path (`work/dit/`, `work/vision/`): vision encoder, tiny DiT and LM through PVA Solutions DLInference
 
 How it works (checked in the generated code): `pva-onnx-compiler` (MLIR-based, **prebuilt x86 binary**, fetched by
 PVA Solutions' CMake) turns the INT8 QDQ ONNX graph into **host** LLVM IR that allocates cuPVA buffers and calls
@@ -194,6 +195,7 @@ code is generated per model, so only graphs that map onto these operators compil
 docker build --platform linux/amd64 -f Dockerfile.onnx -t pva-sdk-onnx:2.10 .   # once
 work/dit/run_orin_pva.sh                    # L4T build of DLInference + dit_runner, run on the Orin PVA, compare
 python3 work/dit/gpu_baseline_dit.py ...    # on the Orin (see below)
+python3 work/vision/gpu_baseline_vision.py --weights swin_t_weights.pth   # on the Orin
 ```
 
 Orin results (2026-12-10, `MODE_30W_16SM`, PVA0 VPS 512 MHz; GPU numbers from `gpu_baseline_dit.py`, CUDA events,
@@ -201,10 +203,14 @@ median of 200; PVA = submit→fence of one `dit_runner` call incl. the DLInferen
 
 | model (one call) | PVA INT8 | GPU FP16 CUDA graph | GPU FP32 CUDA graph | GPU eager | PVA accuracy vs FP32 |
 |---|---|---|---|---|---|
+| Swin-T vision encoder (224×224, 28M, 4.5 GMAC) | **57.8 ms** | **8.2 ms** | 16.3 ms | 31 ms | cos 0.976, top-1 same, top-5 4/5 (1 image) |
 | tiny DiT, 1 flow-matching step (N=32 tokens, 3.3M) | **3.71 ms** | **0.59 ms** | 1.06 ms | 5.6 ms | velocity cos 0.981 |
 | TinyLM window recompute (32 tokens) | 3.74 ms | — | — | 5.2 ms | cos 0.992, top-1 0.81 |
 
 - PVA outputs are **bit-identical** to the earlier EMU runs, so the EMU accuracy numbers below are silicon numbers.
+- Swin-T: the GPU (CUDA graph, FP16) is **7.0× faster**; the PVA is still 1.9× slower than eager PyTorch here
+  (≈78 GMAC/s on the PVA). Accuracy is checked on one image only (`daisy.jpg`, the PVA Solutions sample; ORT INT8
+  QDQ vs FP32 cos 0.989), not on an ImageNet set.
 - DiT: the GPU (CUDA graph, FP16) is **6.3× faster** per step; a 10-step Euler action chunk is ≈37 ms on the PVA vs
   ≈5.9 ms on the GPU.
 - NVIDIA's prebuilt GEMM-based operators reach ≈28 GMAC/s (≈105 M MACs in 3.7 ms) vs ≈0.8 GMAC/s for the
@@ -212,6 +218,16 @@ median of 200; PVA = submit→fence of one `dit_runner` call incl. the DLInferen
   hand-written one-token KV decode (4.13 ms), but less accurate (top-1 0.81 vs 1.00). The gap is the headroom of the
   hand-written kernels.
 - GPU cos vs FP32: 1.00000 (FP32 and FP16).
+
+### Vision encoder (`work/vision/`)
+- Model: `swin_t_Opset18.onnx` (ONNX model zoo, = torchvision `swin_t` IMAGENET1K_V1, FP32 cos 1.000000), quantized
+  by PVA Solutions' `quantize_model.py` (modelopt INT8 QDQ, calibrated on `daisy.jpg`, first Q node removed →
+  int8 HWC input). Copy `swin_t_Opset18.onnx`, the `*_processed.onnx` from a PVA Solutions build and `daisy.jpg`
+  (`samples/assets/onnx`) into `work/vision`; `run_orin_pva.sh swin_t` builds it into `dit_runner`.
+- `vision.py prep|cmp` (input / PVA vs ORT FP32 / INT8), `gpu_baseline_vision.py` (torchvision weights saved as
+  `swin_t_weights.pth` on a machine with internet).
+- Vision encoders in real VLAs are mostly plain ViTs (SigLIP, DINOv2); the compiler's attention pattern is the
+  Swin windowed one, so whether those compile is not checked yet.
 
 ### Tiny flow-matching DiT
 - `make_dit.py` → `tiny_dit*.onnx` (+ calib/test npy), `quantize_dit.py` (modelopt INT8 QDQ, int8 input),
