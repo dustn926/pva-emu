@@ -1,4 +1,4 @@
-"""prep: write the int8 HWC input for dit_runner.  cmp: compare PVA(EMU) output with FP32 and ORT fake-quant.
+"""prep: write the int8 HWC input for dit_runner.  cmp: compare the PVA output with FP32 and ORT fake-quant.
   python3 compare.py prep tiny_dit           -> tiny_dit_in_s8.bin
   python3 compare.py cmp  tiny_dit           (after dit_runner wrote tiny_dit_out_pva.bin)
 """
@@ -44,6 +44,6 @@ def stats(a, b, full=False):
 print(f"velocity tokens: {N - 1 - N_CTX} x {ACT_DIM},  |ref| range [{ref[act, :ACT_DIM].min():.3f}, {ref[act, :ACT_DIM].max():.3f}]")
 print(f"ORT FP32       vs PyTorch FP32 : {stats(fp32, ref)}")
 print(f"ORT INT8 (QDQ) vs PyTorch FP32 : {stats(fq, ref)}")
-print(f"PVA EMU        vs PyTorch FP32 : {stats(pva, ref)}")
-print(f"PVA EMU        vs ORT INT8 QDQ : {stats(pva, fq)}")
+print(f"PVA            vs PyTorch FP32 : {stats(pva, ref)}")
+print(f"PVA            vs ORT INT8 QDQ : {stats(pva, fq)}")
 print(f"  (all N x D)  PVA vs ORT INT8 : {stats(pva, fq, True)}   ORT INT8 vs FP32 : {stats(fq, ref, True)}")

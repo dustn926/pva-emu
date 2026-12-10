@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# ONNX-path models (tiny DiT, window TinyLM) on the Orin's real PVA via PVA Solutions DLInference.
+#   work/dit/run_orin_pva.sh [names...]        default: tiny_dit_n32 tiny_lm
+# Needs: image pva-sdk-onnx:2.10 (Dockerfile.onnx) and the Docker volume pva-src holding a PVA Solutions v0.6.0
+# checkout at /src/pva-solutions whose samples/deep_learning/CMakeLists.txt adds /work/dit/runner (see README),
+# plus <name>_processed.onnx / <name>_test_*.npy here (make_dit.py / make_lm.py + quantize_dit.py).
+# The DLInference VPU kernels (pva_dl_lib) are a prebuilt aarch64 binary fetched by PVA Solutions' CMake.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+HOST=${HOST:-jetson}
+IMAGE=${IMAGE:-pva-sdk-onnx:2.10}
+NAMES=${*:-tiny_dit_n32 tiny_lm}
+R='data/pva-run/dit'
+
+docker run --rm --platform linux/amd64 -v pva-src:/src -v "$HERE/..:/work" "$IMAGE" bash -lc "set -e
+  mkdir -p /src/pva-solutions/build_l4t && cd /src/pva-solutions/build_l4t
+  cmake -DPVA_BUILD_MODE=L4T -DPVA_GEN=GEN2 -DPVA_BUILD_OP_FILTER=dl_inference -DDIT_NETS='${NAMES// /;}' .. >cfg.log 2>&1
+  make -j8 dit_runner 2>&1 | grep -E 'error|Built target dit_runner' || true
+  mkdir -p /work/dit/build_l4t
+  cp samples/deep_learning/dit_runner/dit_runner /work/dit/build_l4t/
+  cp -L lib/libnvcv_types_d.so.0 src/operator/libpva_operator.so /work/dit/build_l4t/"
+
+"$HERE/../orin.sh" runtime
+ssh "$HOST" "mkdir -p $R"
+scp -q "$HERE"/build_l4t/* "$HOST:$R/"
+cd "$HERE"
+for n in $NAMES; do
+    N=$(python3 -c "import numpy as np; print(np.load('${n}_test_in.npy').shape[3])")
+    NOUT=$(python3 -c "import numpy as np; print(np.load('${n}_test_ref.npy').size)")
+    python3 compare.py prep "$n" >/dev/null
+    scp -q "${n}_in_s8.bin" "$HOST:$R/"
+    ssh "$HOST" "cd $R && export LD_LIBRARY_PATH=\$HOME/data/pva-run/lib:\$HOME/$R && \
+      ./dit_runner -m $n -i ${n}_in_s8.bin -o ${n}_out_pva.bin -s 1,$N,256 -n $NOUT -r 200 > ${n}_run.log && \
+      grep -o 'run [0-9]*: [0-9.]*' ${n}_run.log | awk '{print \$3}' | sort -n | \
+      awk '{a[NR]=\$1} END {printf \"### $n: submit->fence median %.3f ms, min %.3f ms (%d runs)\n\", a[int((NR+1)/2)], a[1], NR}'"
+    scp -q "$HOST:$R/${n}_out_pva.bin" .
+    if [[ $n == tiny_lm* ]]; then python3 compare_lm.py "$n" | tail -3; else python3 compare.py cmp "$n" | tail -4; fi
+done

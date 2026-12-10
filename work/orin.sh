@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Cross-build the VPU apps in Docker and run them on the Orin's real PVA.
 #   work/orin.sh build [app...]        cross-build (PVA_BUILD_MODE=L4T, GEN2) into work/<app>/build_l4t
+#   work/orin.sh runtime               cuPVA 2.10 runtime -> $HOST:~/data/pva-run/lib (once; deploy does it too)
 #   work/orin.sh deploy [app...]       cuPVA 2.10 runtime + binaries + check scripts -> $HOST:~/data/pva-run/<app>
 #   work/orin.sh run <app> '<cmd>'     run <cmd> on the Orin in ~/data/pva-run/<app> ($PY = Orin python with numpy)
 # apps: gemv attn lmdec (default: all). Env: HOST (default jetson), IMAGE (default pva-sdk:2.10).
@@ -27,8 +28,7 @@ build)
         test -n \"\$(find . -maxdepth 1 -type f -perm -u+x -name \"\$a*\")\"
     done"
     ;;
-deploy)
-    apps=${*:-$ALL}
+runtime | deploy)
     if ! ssh "$HOST" "test -e $R/lib/libcupva_host.so.2.10"; then
         T=$(mktemp -d)
         (cd "$T" && tar xf <(ar p "$ROOT/downloads/pva-sdk-2.10-local_2.10.1_all.deb" data.tar) \
@@ -39,6 +39,8 @@ deploy)
         ssh "$HOST" "cd $R/lib && ln -sf libcupva_host.so.2.10.1 libcupva_host.so.2.10"
         rm -rf "$T"
     fi
+    [ "$cmd" = runtime ] && exit 0
+    apps=${*:-$ALL}
     for a in $apps; do
         ssh "$HOST" "mkdir -p $R/$a"
         bins=$(find "$WORK/$a/build_l4t" -maxdepth 1 -type f -perm -u+x -name "$a*")

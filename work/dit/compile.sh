@@ -1,5 +1,5 @@
 #!/bin/bash
-# Quantize + compile an ONNX model for PVA (run inside pva-emu:2.10 with pva-src volume at /src).
+# Quantize + compile an ONNX model for PVA (run inside pva-sdk-onnx:2.10 with the pva-src volume at /src).
 # usage: compile.sh <name> [onnx-format] [engine-format]   (expects <name>.onnx and <name>_calib.npy)
 set -o pipefail
 name=$1; in_fmt=${2:-CHW}; eng_fmt=${3:-HWC}

@@ -116,7 +116,7 @@ int main(int argc, char **argv)
         CHECK(CupvaStreamSubmit(stream, cmds, status, 1, CUPVA_IN_ORDER, -1, -1));
         bool ok = false;
         CHECK(CupvaFenceWait(&fence, -1, &ok));
-        /* host wall time: meaningful on a real PVA, not under EMU */
+        /* host wall time: submit -> fence, includes the DLInference host-side submit */
         printf("run %d: %.3f ms (host wall)\n", r, now_ms() - t0);
     }
 

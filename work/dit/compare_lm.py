@@ -1,4 +1,4 @@
-"""Compare LM logits: PVA(EMU) vs ORT INT8 QDQ vs PyTorch FP32.   python3 compare_lm.py <name>
+"""Compare LM logits: PVA vs ORT INT8 QDQ vs PyTorch FP32.   python3 compare_lm.py <name>
 (input prep is compare.py prep <name>; output file <name>_out_pva.bin with N x V floats)"""
 import sys
 
@@ -34,6 +34,6 @@ def top5_last(a, b):
 
 
 print(f"logits {N} x {ref.shape[1]}")
-for lbl, a, b in [("ORT INT8 vs FP32", fq, ref), ("PVA EMU  vs FP32", pva, ref), ("PVA EMU  vs ORT INT8", pva, fq)]:
+for lbl, a, b in [("ORT INT8 vs FP32", fq, ref), ("PVA      vs FP32", pva, ref), ("PVA      vs ORT INT8", pva, fq)]:
     print(f"{lbl:22s}: cos(all)={cos(a, b):.4f}  cos(last)={cos(a[-1], b[-1]):.4f}  "
           f"top1-agree={top1(a, b):.2f}  top5(last) overlap={top5_last(a, b)}/5")

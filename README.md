@@ -6,12 +6,16 @@ runtime, so VPU apps are cross-built in an x86 Docker image (Rosetta on Apple Si
 
 ## Layout
 - `Dockerfile` — image `pva-sdk:2.10` (≈0.9 GB): PVA SDK 2.10.1 (NVVPU compiler, L4T cross libs, no EMU) and
-  aarch64 cross gcc. `Dockerfile.onnx` — `pva-sdk-onnx:2.10` on top of it with CUDA 12.6, LLVM 17 and the ONNX
-  quantization packages, only for the PVA Solutions ONNX path (`work/dit`).
+  aarch64 cross gcc. `Dockerfile.onnx` — `pva-sdk-onnx:2.10` on top of it with CUDA 12.6 (+ aarch64 cross
+  cudart/nvcc), LLVM 17 and the ONNX quantization packages, only for the PVA Solutions ONNX path (`work/dit`).
+- Docker volume `pva-src` → `/src/pva-solutions`: PVA Solutions v0.6.0 (+ CV-CUDA/NVCV) for the ONNX path; a Linux
+  volume because macOS' case-insensitive FS breaks the CV-CUDA checkout. Its `samples/deep_learning/CMakeLists.txt`
+  has one added line, `add_subdirectory(/work/dit/runner ${CMAKE_CURRENT_BINARY_DIR}/dit_runner)`.
 - `downloads/pva-sdk-2.10-local_2.10.1_all.deb` — SDK installer (public NVIDIA Artifactory, sha256 0838234…67a6;
   not in git). Also the source of the arm64 cuPVA 2.10 runtime that `work/orin.sh` deploys.
 - `work/orin.sh` — cross-build / deploy / run the VPU apps on the Orin.
-- `work/gemv`, `work/attn`, `work/lmdec` — hand-written VPU kernels (below). `work/dit` — ONNX-path experiments.
+- `work/gemv`, `work/attn`, `work/lmdec` — hand-written VPU kernels (below). `work/dit` — ONNX-path models
+  (tiny DiT action expert, window TinyLM) run through PVA Solutions DLInference.
 
 ## Usage
 ```bash
@@ -120,7 +124,7 @@ compared with the FP32 window model's logits at every position:
 |---|---|---|---|---|
 | PVA decode vs numpy mirror of the same int8 scheme | 0.9999 | 0.9999 | 1.00 | 4/5 |
 | **PVA decode vs FP32** | **0.9998** | **0.9999** | **1.00** | **5/5** |
-| [ref] ONNX-compiled window model (EMU) vs FP32 | 0.9924 | 0.9968 | 0.81 | 5/5 |
+| [ref] ONNX-compiled window model (Orin PVA) vs FP32 | 0.9924 | 0.9968 | 0.81 | 5/5 |
 
 Per token: 3.34 M MACs and 3.45 MB of weights streamed.
 Not yet: both VPUs (one program uses one VPU), batching tokens, x/k/v by DMA instead of the host append.
@@ -177,16 +181,43 @@ VPU cycles per section at t=31 (`lmdec_prof`):
 Obvious next steps: several independent accumulator chains in `gemv_outer`, vectorized GELU (or a LUT /
 tanh form) and quantization, both VPUs, and re-measuring at MAXN (VPS clock uncapped).
 
-## ONNX path (`work/dit/`): tiny DiT and LM through pva-onnx-compiler
+## ONNX path (`work/dit/`): tiny DiT and LM through PVA Solutions DLInference
 
-Done early on the PVA SDK EMU (since removed from this repo) with PVA Solutions v0.6.0 built for EMU in a
-Docker volume (`pva-src`); **not yet run on the Orin** (needs a PVA Solutions L4T build). The compiler rules
-below still hold; the accuracy numbers are functional-emulator results.
+How it works (checked in the generated code): `pva-onnx-compiler` (MLIR-based, **prebuilt x86 binary**, fetched by
+PVA Solutions' CMake) turns the INT8 QDQ ONNX graph into **host** LLVM IR that allocates cuPVA buffers and calls
+prebuilt VPU operators (`pva_lib_gemm_i8`, `pva_lib_layernorm_f32i8`, `pva_lib_windowed_qk_matmul_add_softmax`,
+`pva_lib_windowed_av_matmul`, …); `llc` compiles that IR for the host CPU (aarch64 on L4T). The VPU kernels
+themselves (`pva_dl_lib`) are a **prebuilt binary** downloaded from NVIDIA Artifactory at configure time — no VPU
+code is generated per model, so only graphs that map onto these operators compile (hence no KV cache).
+
+```bash
+docker build --platform linux/amd64 -f Dockerfile.onnx -t pva-sdk-onnx:2.10 .   # once
+work/dit/run_orin_pva.sh                    # L4T build of DLInference + dit_runner, run on the Orin PVA, compare
+python3 work/dit/gpu_baseline_dit.py ...    # on the Orin (see below)
+```
+
+Orin results (2026-12-10, `MODE_30W_16SM`, PVA0 VPS 512 MHz; GPU numbers from `gpu_baseline_dit.py`, CUDA events,
+median of 200; PVA = submit→fence of one `dit_runner` call incl. the DLInference host submit, median of 200):
+
+| model (one call) | PVA INT8 | GPU FP16 CUDA graph | GPU FP32 CUDA graph | GPU eager | PVA accuracy vs FP32 |
+|---|---|---|---|---|---|
+| tiny DiT, 1 flow-matching step (N=32 tokens, 3.3M) | **3.71 ms** | **0.59 ms** | 1.06 ms | 5.6 ms | velocity cos 0.981 |
+| TinyLM window recompute (32 tokens) | 3.74 ms | — | — | 5.2 ms | cos 0.992, top-1 0.81 |
+
+- PVA outputs are **bit-identical** to the earlier EMU runs, so the EMU accuracy numbers below are silicon numbers.
+- DiT: the GPU (CUDA graph, FP16) is **6.3× faster** per step; a 10-step Euler action chunk is ≈37 ms on the PVA vs
+  ≈5.9 ms on the GPU.
+- NVIDIA's prebuilt GEMM-based operators reach ≈28 GMAC/s (≈105 M MACs in 3.7 ms) vs ≈0.8 GMAC/s for the
+  hand-written GEMV decode (`lmdec`): the window LM recomputing 32 tokens per step (3.74 ms) is *faster* than the
+  hand-written one-token KV decode (4.13 ms), but less accurate (top-1 0.81 vs 1.00). The gap is the headroom of the
+  hand-written kernels.
+- GPU cos vs FP32: 1.00000 (FP32 and FP16).
 
 ### Tiny flow-matching DiT
 - `make_dit.py` → `tiny_dit*.onnx` (+ calib/test npy), `quantize_dit.py` (modelopt INT8 QDQ, int8 input),
-  `compile.sh <name>` (quantize + pva-onnx-compiler + llc), `runner/` (`dit_runner`, auto-links every
-  `*_processed.onnx`), `run_probe.sh <names…>` (compile+build+run+compare), `compare.py` (PVA vs ORT INT8 vs FP32),
+  `compile.sh <name>` (quantize + pva-onnx-compiler + llc, to check a model compiles), `runner/` (`dit_runner`;
+  `-DDIT_NETS=...` picks the networks, default every `*_processed.onnx`), `run_orin_pva.sh <names…>`
+  (build + run on the Orin + compare), `compare.py` (PVA vs ORT INT8 vs FP32), `gpu_baseline_dit.py`,
   `probe.py` single-op probes, `inspect_ops.py` op/shape dump.
 - Model rules pva-onnx-compiler (v0.6.0) accepts — learned from failures, mirror torchvision Swin-T:
   1. one 4-D NCHW input `[1, D, 1, N]` entering a 1×1 Conv, then `permute(0,2,3,1)` → keep tokens 4-D `[1,1,N,D]`;
@@ -195,13 +226,13 @@ below still hold; the accuracy numbers are functional-emulator results.
   3. no constant `[1,1,N,D]` Add (learned pos-embedding) before LayerNorm — put position info in the input.
   4. no trailing Slice on the output — return all tokens, slice on the host.
   5. attention without Softmax does not compile (compiler pattern-matches MatMul→Softmax→MatMul).
-- Accuracy (EMU GEN2; cos, PVA vs PyTorch FP32 on the 16×7 velocity):
+- Accuracy (cos, PVA vs PyTorch FP32 on the 16×7 velocity; found on the EMU, identical on the Orin):
   N=25 tokens 0.38 (bad) · **N=32 tokens 0.98**. Probes: Conv/LN exact vs ORT INT8, MLP 0.995,
   attention is the deviating op (N=25 0.94, 32 0.99, 49 0.97, 64 0.94 vs ORT INT8) → use N = 32.
 
 ### Tiny LM decoder (`make_lm.py`, `make_lm_kv.py`, `compare_lm.py`)
 - **Window mode works** (`tiny_lm`: d256, 4 layers, vocab 512, causal window N=32, 3.4M): recomputes all 32
-  positions per step. EMU GEN2 vs PyTorch FP32: cos 0.992 (last token 0.997), last-token top-5 5/5
+  positions per step. PVA vs PyTorch FP32: cos 0.992 (last token 0.997), last-token top-5 5/5
   (ORT INT8: 0.991). Rule 6: the causal mask must be per-head `[1, h, N, N]` (Swin rel-pos-bias shape);
   `[1, 1, N, N]` → "Unsupported bias shape for PVA MHSA".
 - **KV-cache decode does not compile** (`tiny_lm_kv*`, cache packed into the single input; fp32-verified

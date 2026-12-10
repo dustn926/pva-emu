@@ -3,11 +3,15 @@
 # Build:  docker build --platform linux/amd64 -f Dockerfile.onnx -t pva-sdk-onnx:2.10 .
 FROM --platform=linux/amd64 pva-sdk:2.10
 
-# Minimal x86 CUDA toolkit (nvcc + cudart headers) — PVA Solutions' CMake requires it (ONNX path, work/dit)
+# Minimal x86 CUDA toolkit (nvcc + cudart headers) — PVA Solutions' CMake requires it (ONNX path, work/dit) —
+# plus the aarch64 (Jetson) cross target libs for PVA_BUILD_MODE=L4T builds
 RUN wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb \
     && dpkg -i cuda-keyring_1.1-1_all.deb && rm cuda-keyring_1.1-1_all.deb \
+    && echo "deb [signed-by=/usr/share/keyrings/cuda-archive-keyring.gpg] https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/cross-linux-aarch64/ /" \
+        > /etc/apt/sources.list.d/cuda-cross-aarch64.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6 \
+        cuda-cudart-cross-aarch64-12-6 cuda-nvcc-cross-aarch64-12-6 \
     && rm -rf /var/lib/apt/lists/*
 ENV PATH=/usr/local/cuda-12.6/bin:$PATH
 
