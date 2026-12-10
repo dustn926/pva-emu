@@ -190,7 +190,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    printf("attn H=%d DH=%d C=%d (cmax %d): best host wall %.3f ms over %d run(s) (meaningful on HW only)\n", H, DH, C,
+    printf("attn H=%d DH=%d C=%d (cmax %d): best host wall %.3f ms over %d run(s)\n", H, DH, C,
            CM, best, reps);
 
     FILE *f = fopen(oPath, "wb");

@@ -159,7 +159,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    printf("gemv M=%d K=%d tiles=%d: best host wall %.3f ms over %d run(s) (meaningful on HW only)\n", M, K, tiles,
+    printf("gemv M=%d K=%d tiles=%d: best host wall %.3f ms over %d run(s)\n", M, K, tiles,
            best, reps);
 
     FILE *f = fopen(yPath, "wb");

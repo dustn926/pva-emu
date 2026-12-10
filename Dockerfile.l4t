@@ -1,6 +1,0 @@
-# pva-emu:2.10-l4t = pva-emu:2.10 + the aarch64 cross compiler, for PVA_BUILD_MODE=L4T (real Jetson PVA).
-#   docker build --platform linux/amd64 -f Dockerfile.l4t -t pva-emu:2.10-l4t .
-# The SDK's L4T host libs (pva-sdk-2.10-l4t-cross/-dev) are already in the base image.
-FROM --platform=linux/amd64 pva-emu:2.10
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-    && rm -rf /var/lib/apt/lists/*

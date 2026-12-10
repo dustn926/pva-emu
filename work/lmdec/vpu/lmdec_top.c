@@ -5,23 +5,13 @@
 
 #include <cupva_device.h>
 
-/* perfmon only on real silicon (the EMU has no cycle model) */
-#ifndef LMDEC_PERF
-#if defined(PVA_BUILD_MODE) && defined(PVA_EMU) && PVA_BUILD_MODE == PVA_EMU
-#define LMDEC_PERF 0
-#else
-#define LMDEC_PERF 1
-#endif
-#endif
-#if LMDEC_PERF
-#include <cupva_device_debug.h>
-#endif
+#include <cupva_device_debug.h> /* perfmon */
 
 /* section profiler (LMDEC_PROF=1, built as lmdec_prof): perfmon sample at every section switch */
 #ifndef LMDEC_PROF
 #define LMDEC_PROF 0
 #endif
-#if LMDEC_PROF && LMDEC_PERF
+#if LMDEC_PROF
 static PerfmonSample profLast;
 static int32_t profCur;
 static int32_t profAcc[PROF_N];
@@ -221,11 +211,9 @@ static void linear(Flow &w, const float *x, int32_t K, int32_t M, float *y)
 
 CUPVA_VPU_MAIN()
 {
-#if LMDEC_PERF
     PerfmonSample s0, s1;
     cupvaPerfmonTakeSample(s0);
-#endif
-#if LMDEC_PROF && LMDEC_PERF
+#if LMDEC_PROF
     for (int32_t i = 0; i < PROF_N; i++)
         profAcc[i] = 0;
     profCur = PROF_OTHER;
@@ -327,7 +315,6 @@ CUPVA_VPU_MAIN()
     linear(w, aBuf, D_MODEL, VOCAB, logitsTileVMEM);
 
     int32_t *perf = (int32_t *)(kvOut + KV_BYTES);
-#if LMDEC_PERF
     cupvaPerfmonTakeSample(s1);
     for (int32_t i = 0; i < PERF_N; i++)
         perf[i] = i < PERFMON_COUNT ? cupvaPerfmonReportRaw(s0, s1, (PerfmonCounters)i) : 0;
@@ -335,10 +322,6 @@ CUPVA_VPU_MAIN()
     prof(PROF_OTHER);
     for (int32_t i = 0; i < PROF_N; i++)
         perf[PROF_BASE + i] = profAcc[i];
-#endif
-#else
-    for (int32_t i = 0; i < PERF_N; i++)
-        perf[i] = 0;
 #endif
 
     cupvaRasterDataFlowSync(logitsDF);

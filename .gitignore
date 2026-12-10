@@ -14,6 +14,7 @@ build_l4t/
 
 # generated models, compiler outputs, data and results (reproducible with the scripts)
 *.onnx
+!Dockerfile.onnx
 *.ll
 *.s
 *.npy
