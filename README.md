@@ -3,7 +3,8 @@
 x86_64 Ubuntu 22.04 Docker image (Rosetta) with PVA SDK 2.10.1 (NVVPU compiler + EMU), a minimal CUDA 12.6 toolkit,
 LLVM 17 and the ONNX quantization packages for PVA Solutions DLInference.
 
-**EMU is functional only: no timing/cycles, no CUDA/NvSci interop.** Measure time on a real Orin/Thor.
+**EMU is functional only: no timing/cycles, no CUDA/NvSci interop.** Measure time on a real Orin/Thor:
+`Dockerfile.l4t` adds the aarch64 cross compiler for `PVA_BUILD_MODE=L4T` builds (see "Real Orin PVA" below).
 
 ## Layout
 - `Dockerfile` — image `pva-emu:2.10`
@@ -168,9 +169,8 @@ compared with the FP32 window model's logits at every position (~1 s of EMU time
 | **PVA decode vs FP32** | **0.9998** | **0.9999** | **1.00** | **5/5** |
 | [ref] ONNX-compiled window model on PVA vs FP32 | 0.9924 | 0.9968 | 0.81 | 5/5 |
 
-Per token: 3.34 M MACs and 3.45 MB of weights streamed (GEMV is weight-bandwidth-bound, as on the GPU).
-Not yet: cycle/latency on Orin, both VPUs (one program uses one VPU), batching tokens, x/k/v by DMA
-instead of the host append, FP32 GPU baseline timing for the same model.
+Per token: 3.34 M MACs and 3.45 MB of weights streamed.
+Not yet: both VPUs (one program uses one VPU), batching tokens, x/k/v by DMA instead of the host append.
 
 ### GPU baseline for the same decode (`work/lmdec/gpu_baseline.py`)
 
@@ -185,5 +185,57 @@ work/lmdec/run_orin_gpu.sh            # copies 3 .py files to jetson:~/data/pva-
 ```
 
 Checked on the Mac (2026-12-06, CPU and MPS): KV decode and window variants give cos 1.00000 / top-1 1.00
-vs FP32. The CUDA-graph path and all real timings still need the Orin (offline). Record `nvpmodel -q`
-with the numbers (the earlier ActionFlow runs were MODE_30W).
+vs FP32.
+
+Jetson AGX Orin, 2026-12-10, `MODE_30W_16SM` (GPU max 612 MHz), JetPack R39.2, torch 2.9.1+cu130,
+median ms/token (`run/gpu_baseline_orin.json`), all cos 1.00000 / top-1 1.00 vs FP32:
+
+| variant | FP32 | FP16 |
+|---|---|---|
+| KV cache, eager | 6.52 | 6.64 |
+| **KV cache, CUDA graph** | 1.33 | **0.96** |
+| window recompute, eager | 5.18 | 5.22 |
+
+Eager time is launch overhead (~50 kernels per token for a 3.4M model); CUDA graph is the fair GPU number.
+
+### Real Orin PVA (`work/lmdec/run_orin_pva.sh`)
+
+The Orin has only the cuPVA 2.9 runtime and no compiler, so the app is cross-built in Docker
+(`PVA_BUILD_MODE=L4T`, GEN2) and the arm64 cuPVA **2.10** runtime from the SDK installer is copied to
+`~/data/pva-run/lib` (`LD_LIBRARY_PATH`; no root, no system package change). VPU app authentication is off
+by default on JetPack, so no allowlist was needed; the user only has to be in the `video` group
+(`/dev/nvhost-ctrl-pva0`).
+
+```bash
+docker build --platform linux/amd64 -f Dockerfile.l4t -t pva-emu:2.10-l4t .   # once
+work/lmdec/run_orin_pva.sh                                                     # build, run, fetch
+```
+
+- `lmdec -r R -t timing.csv`: each step's program is submitted R times (idempotent) → median submit→fence
+  time; the VPU also returns perfmon deltas for the whole step (appended to the kvOut tile).
+- `lmdec_prof`: same kernel with a perfmon sample at every section switch → VPU cycles per section
+  (≈8% sampling overhead, so time it with `lmdec`, not `lmdec_prof`).
+
+Results (2026-12-10, `MODE_30W_16SM`, **PVA0 VPS capped at 512 MHz** by nvpmodel; MAXN uncaps it, 50W = 704 MHz):
+
+- Correctness: logits are **bit-identical to the EMU** (max |d| = 0) → same accuracy table as above
+  (cos 0.9998 / top-1 1.00 vs FP32). GEMV (`work/gemv`) is exact int32 on silicon too.
+- **4.13 ms/token** submit→fence (4.09 ms at t=0 → 4.18 ms at t=31), + 0.18 ms/token host program build
+  (create + `CompileDataFlows`, could be cached per cache length). 2.04–2.09 M VPU cycles/token = 4.08 ms at
+  512 MHz → launch overhead is < 0.1 ms.
+- VPU waits on DMA only ~1.3 K cycles/token: **compute-bound, not weight-bandwidth-bound**. Of the active
+  cycles, 43% issue instructions and 56% are decode stalls (register dependencies).
+- One VPU of one PVA; the GPU (CUDA graph, FP16) is **4.3× faster** at 0.96 ms/token in the same power mode.
+
+VPU cycles per section at t=31 (`lmdec_prof`):
+
+| section | cycles | share | note |
+|---|---|---|---|
+| GEMV (incl. chunk add + dequant) | 1.01 M | 48% | 3.34 M MACs → 3.3 MAC/cycle vs 32 lanes: the `dvmaddhw` chain on one accumulator pair is latency-bound (~9.6 cycles per reduction step) |
+| GELU (scalar exact erf) | 0.67 M | 32% | 4096 elements × ~164 cycles, scalar float |
+| activation quantization | 0.23 M | 11% | scalar max + round |
+| attention (scores, softmax, P·V) | 0.06–0.11 M | 3–5% | grows with cache length |
+| LayerNorm / other | 0.07 M | 3% | |
+
+Obvious next steps: several independent accumulator chains in `gemv_outer`, vectorized GELU (or a LUT /
+tanh form) and quantization, both VPUs, and re-measuring at MAXN (VPS clock uncapped).

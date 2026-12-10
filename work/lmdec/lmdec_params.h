@@ -24,4 +24,13 @@
 #define VEC 32
 #define PAD 64
 
+/* kvOut tile = new k/v [L][2][D] int8, then PERF_N int32:
+ *   [0..12]  perfmon deltas for the whole step (index = PerfmonCounters enum; zeros on EMU)
+ *   [16..23] VPU cycles per section (lmdec_prof build only, see PROF_* below) */
+#define PERF_N 24
+#define PROF_BASE 16
+enum { PROF_OTHER, PROF_QUANT, PROF_GEMV, PROF_LN, PROF_ATTN, PROF_GELU, PROF_N };
+#define KV_BYTES (2 * N_LAYER * D_MODEL)
+#define KV_OUT_BYTES (KV_BYTES + PERF_N * 4)
+
 #endif

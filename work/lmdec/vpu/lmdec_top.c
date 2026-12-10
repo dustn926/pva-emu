@@ -5,11 +5,49 @@
 
 #include <cupva_device.h>
 
+/* perfmon only on real silicon (the EMU has no cycle model) */
+#ifndef LMDEC_PERF
+#if defined(PVA_BUILD_MODE) && defined(PVA_EMU) && PVA_BUILD_MODE == PVA_EMU
+#define LMDEC_PERF 0
+#else
+#define LMDEC_PERF 1
+#endif
+#endif
+#if LMDEC_PERF
+#include <cupva_device_debug.h>
+#endif
+
+/* section profiler (LMDEC_PROF=1, built as lmdec_prof): perfmon sample at every section switch */
+#ifndef LMDEC_PROF
+#define LMDEC_PROF 0
+#endif
+#if LMDEC_PROF && LMDEC_PERF
+static PerfmonSample profLast;
+static int32_t profCur;
+static int32_t profAcc[PROF_N];
+static int32_t cyc(PerfmonSample const &a, PerfmonSample const &b)
+{
+    return cupvaPerfmonReportRaw(a, b, PERFMON_NO_INSTRUCTION) + cupvaPerfmonReportRaw(a, b, PERFMON_VALID_INSTRUCTION) +
+           cupvaPerfmonReportRaw(a, b, PERFMON_STALL_INSTRUCTION_DECODE) + cupvaPerfmonReportRaw(a, b, PERFMON_VPU_WAITING);
+}
+static void prof(int32_t next)
+{
+    PerfmonSample s;
+    cupvaPerfmonTakeSample(s);
+    profAcc[profCur] += cyc(profLast, s);
+    profLast = s;
+    profCur  = next;
+}
+#define PROF(x) prof(x)
+#else
+#define PROF(x) ((void)0)
+#endif
+
 VMEM(A, int8_t, wTileVMEM, RDF_DOUBLE(int8_t, TM, W_ROWS) + PAD);
 VMEM(A, int8_t, ktTileVMEM, RDF_DOUBLE(int8_t, C_MAX, DH) + PAD);
 VMEM(B, int8_t, vTileVMEM, RDF_DOUBLE(int8_t, DH, C_MAX) + PAD);
 VMEM(B, float, logitsTileVMEM, RDF_DOUBLE(float, VOCAB, 1));
-VMEM(B, int8_t, kvTileVMEM, RDF_DOUBLE(int8_t, 2 * N_LAYER * D_MODEL, 1));
+VMEM(B, int8_t, kvTileVMEM, RDF_DOUBLE(int8_t, KV_OUT_BYTES, 1));
 VMEM(A, RasterDataFlowHandler, wDF);
 VMEM(A, RasterDataFlowHandler, ktDF);
 VMEM(B, RasterDataFlowHandler, vDF);
@@ -154,7 +192,9 @@ struct Flow
 /* y[M] = W x + b with x quantized here; consumes (M/32)*(K/256) tiles of the weight stream. */
 static void linear(Flow &w, const float *x, int32_t K, int32_t M, float *y)
 {
+    PROF(PROF_QUANT);
     float xs = quant(x, K, xq);
+    PROF(PROF_GEMV);
     for (int32_t s = 0; s < M / TM; s++)
     {
         for (int32_t c = 0; c < K / KCH; c++)
@@ -176,10 +216,21 @@ static void linear(Flow &w, const float *x, int32_t K, int32_t M, float *y)
             w.off = cupvaRasterDataFlowGetOffset(wDF, w.off);
         }
     }
+    PROF(PROF_OTHER);
 }
 
 CUPVA_VPU_MAIN()
 {
+#if LMDEC_PERF
+    PerfmonSample s0, s1;
+    cupvaPerfmonTakeSample(s0);
+#endif
+#if LMDEC_PROF && LMDEC_PERF
+    for (int32_t i = 0; i < PROF_N; i++)
+        profAcc[i] = 0;
+    profCur = PROF_OTHER;
+    cupvaPerfmonTakeSample(profLast);
+#endif
     Flow w  = {0, cupvaRasterDataFlowGetLinePitch(wDF)};
     Flow kt = {0, cupvaRasterDataFlowGetLinePitch(ktDF)};
     Flow vc = {0, cupvaRasterDataFlowGetLinePitch(vDF)};
@@ -203,8 +254,11 @@ CUPVA_VPU_MAIN()
     for (int32_t l = 0; l < N_LAYER; l++)
     {
         /* ---- attention */
+        PROF(PROF_LN);
         layernorm(hBuf, P + (4 * l) * pp, P + (4 * l + 1) * pp, aBuf);
+        PROF(PROF_OTHER);
         linear(w, aBuf, D_MODEL, 3 * D_MODEL, yBuf); /* [q | k | v], each [H][DH] */
+        PROF(PROF_ATTN);
         float qs  = quant(yBuf, D_MODEL, qq);
         float ikS = 1.0f / kS[l], ivS = 1.0f / vS[l];
         for (int32_t i = 0; i < D_MODEL; i++)
@@ -248,22 +302,44 @@ CUPVA_VPU_MAIN()
             kt.off = cupvaRasterDataFlowGetOffset(ktDF, kt.off);
             vc.off = cupvaRasterDataFlowGetOffset(vDF, vc.off);
         }
+        PROF(PROF_OTHER);
         linear(w, ctx, D_MODEL, D_MODEL, yBuf);
         for (int32_t i = 0; i < D_MODEL; i++)
             hBuf[i] += yBuf[i];
 
         /* ---- MLP */
+        PROF(PROF_LN);
         layernorm(hBuf, P + (4 * l + 2) * pp, P + (4 * l + 3) * pp, aBuf);
+        PROF(PROF_OTHER);
         linear(w, aBuf, D_MODEL, D_MLP, aBuf + 0); /* in place is fine: x is quantized before any output */
+        PROF(PROF_GELU);
         for (int32_t i = 0; i < D_MLP; i++)
             aBuf[i] = gelu_f(aBuf[i]);
+        PROF(PROF_OTHER);
         linear(w, aBuf, D_MLP, D_MODEL, yBuf);
         for (int32_t i = 0; i < D_MODEL; i++)
             hBuf[i] += yBuf[i];
     }
 
+    PROF(PROF_LN);
     layernorm(hBuf, P + 16 * pp, P + 17 * pp, aBuf);
+    PROF(PROF_OTHER);
     linear(w, aBuf, D_MODEL, VOCAB, logitsTileVMEM);
+
+    int32_t *perf = (int32_t *)(kvOut + KV_BYTES);
+#if LMDEC_PERF
+    cupvaPerfmonTakeSample(s1);
+    for (int32_t i = 0; i < PERF_N; i++)
+        perf[i] = i < PERFMON_COUNT ? cupvaPerfmonReportRaw(s0, s1, (PerfmonCounters)i) : 0;
+#if LMDEC_PROF
+    prof(PROF_OTHER);
+    for (int32_t i = 0; i < PROF_N; i++)
+        perf[PROF_BASE + i] = profAcc[i];
+#endif
+#else
+    for (int32_t i = 0; i < PERF_N; i++)
+        perf[i] = 0;
+#endif
 
     cupvaRasterDataFlowSync(logitsDF);
     cupvaRasterDataFlowTrig(logitsDF);

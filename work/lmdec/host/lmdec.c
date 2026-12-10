@@ -1,5 +1,7 @@
 /* Autoregressive TinyLM decode on the VPU, one program submit per token (layouts in lmdec_params.h).
- *   lmdec -w wstream.bin -p params.bin -x emb.bin -n N -o logits_pva.bin
+ *   lmdec -w wstream.bin -p params.bin -x emb.bin -n N -o logits_pva.bin [-r R] [-t timing.csv]
+ * -r R : submit each step's program R times (the step is idempotent) and report the median
+ * -t   : per-token CSV: build ms (program create + dataflow compile), submit->fence ms, perfmon counters
  * Step t: cache holds t tokens; the VPU returns logits and the new token's int8 k/v, which the host
  * appends to the DRAM caches (Kt column t, V row t) before the next step. */
 #include "lmdec_params.h"
@@ -25,7 +27,14 @@
         }                                                                       \
     } while (0)
 
-PVA_DECLARE_EXECUTABLE(lmdec_dev)
+/* LMDEC_DEV selects the device image: lmdec_dev, or lmdec_prof_dev for the profiling build */
+#ifndef LMDEC_DEV
+#define LMDEC_DEV lmdec_dev
+#endif
+#define DECLARE_EXEC(x) PVA_DECLARE_EXECUTABLE(x)
+#define EXEC_DATA(x) PVA_EXECUTABLE_DATA(x)
+#define EXEC_SIZE(x) PVA_EXECUTABLE_SIZE(x)
+DECLARE_EXEC(LMDEC_DEV)
 
 #define KV_ROW (N_LAYER * N_HEAD * DH) /* = N_LAYER * D_MODEL */
 
@@ -54,6 +63,12 @@ static double nowMs(void)
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
+static int cmpDouble(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
 static void *devPtr(cupvaCmd_t *prog, const char *name)
 {
     cupvaParameter_t p;
@@ -80,7 +95,9 @@ int main(int argc, char **argv)
     const char *wPath = "wstream.bin", *pPath = "params.bin", *xPath = "emb.bin", *oPath = "logits_pva.bin";
     int32_t N = 1;
     int opt;
-    while ((opt = getopt(argc, argv, "w:p:x:n:o:")) != -1)
+    int32_t R = 1;
+    const char *tPath = NULL;
+    while ((opt = getopt(argc, argv, "w:p:x:n:o:r:t:")) != -1)
     {
         switch (opt)
         {
@@ -89,6 +106,8 @@ int main(int argc, char **argv)
         case 'x': xPath = optarg; break;
         case 'n': N = atoi(optarg); break;
         case 'o': oPath = optarg; break;
+        case 'r': R = atoi(optarg) < 1 ? 1 : atoi(optarg); break;
+        case 't': tPath = optarg; break;
         default: return 1;
         }
     }
@@ -109,7 +128,7 @@ int main(int argc, char **argv)
     }
 
     cupvaExecutable_t exec;
-    CHECK(CupvaExecutableCreate(&exec, PVA_EXECUTABLE_DATA(lmdec_dev), PVA_EXECUTABLE_SIZE(lmdec_dev)));
+    CHECK(CupvaExecutableCreate(&exec, EXEC_DATA(LMDEC_DEV), EXEC_SIZE(LMDEC_DEV)));
 
     float *p_d, *p_h;
     CHECK(CupvaMemAlloc((void **)&p_d, pBytes, CUPVA_READ_WRITE, CUPVA_ALLOC_DRAM));
@@ -124,7 +143,7 @@ int main(int argc, char **argv)
     CHECK(CupvaMemGetHostPointer((void **)&kt_h, kt_d));
     CHECK(CupvaMemAlloc((void **)&v_d, vBytes, CUPVA_READ_WRITE, CUPVA_ALLOC_DRAM));
     CHECK(CupvaMemGetHostPointer((void **)&v_h, v_d));
-    CHECK(CupvaMemAlloc((void **)&kv_d, 2 * KV_ROW, CUPVA_READ_WRITE, CUPVA_ALLOC_DRAM));
+    CHECK(CupvaMemAlloc((void **)&kv_d, KV_OUT_BYTES, CUPVA_READ_WRITE, CUPVA_ALLOC_DRAM));
     CHECK(CupvaMemGetHostPointer((void **)&kv_h, kv_d));
     CHECK(CupvaMemAlloc((void **)&lg_d, VOCAB * sizeof(float), CUPVA_READ_WRITE, CUPVA_ALLOC_DRAM));
     CHECK(CupvaMemGetHostPointer((void **)&lg_h, lg_d));
@@ -138,10 +157,20 @@ int main(int argc, char **argv)
     CHECK(CupvaStreamCreate(&stream, CUPVA_PVA0, CUPVA_VPU_ANY));
 
     float *logits = (float *)malloc((size_t)N * VOCAB * sizeof(float));
-    double total  = 0.0;
+    double total = 0.0, totalBuild = 0.0;
+    double *runs = (double *)malloc((size_t)R * sizeof(double));
+    FILE *tf     = tPath ? fopen(tPath, "w") : NULL;
+    if (tf)
+    {
+        fprintf(tf, "token,build_ms,run_ms_median,run_ms_min");
+        for (int32_t i = 0; i < PERF_N; i++)
+            fprintf(tf, ",pm%d", i);
+        fprintf(tf, "\n");
+    }
     for (int32_t t = 0; t < N; t++)
     {
         int32_t len = t + 1;
+        double tb   = nowMs();
         cupvaCmd_t prog;
         CHECK(CupvaCmdProgramCreate(&prog, exec));
         cupvaParameter_t p, hnd[6];
@@ -167,30 +196,48 @@ int main(int argc, char **argv)
         cupvaRasterDataFlowParams_t lp = {.ptrDst = lg_d, .linePitchDst = VOCAB, .dstWidth = VOCAB, .dstHeight = 1,
                                           .tileWidth = VOCAB, .tileHeight = 1, .bpp = sizeof(float)};
         addRdf(&prog, &hnd[4], "logitsDF", "logitsTileVMEM", &lp);
-        cupvaRasterDataFlowParams_t op = {.ptrDst = kv_d, .linePitchDst = 2 * KV_ROW, .dstWidth = 2 * KV_ROW,
-                                          .dstHeight = 1, .tileWidth = 2 * KV_ROW, .tileHeight = 1, .bpp = 1};
+        cupvaRasterDataFlowParams_t op = {.ptrDst = kv_d, .linePitchDst = KV_OUT_BYTES, .dstWidth = KV_OUT_BYTES,
+                                          .dstHeight = 1, .tileWidth = KV_OUT_BYTES, .tileHeight = 1, .bpp = 1};
         addRdf(&prog, &hnd[5], "kvDF", "kvTileVMEM", &op);
         CHECK(CupvaCmdProgramCompileDataFlows(&prog));
+        double build = nowMs() - tb;
+        totalBuild += build;
 
-        cupvaFence_t fence;
-        cupvaCmd_t rf;
-        CHECK(CupvaFenceInit(&fence, sync));
-        CHECK(CupvaCmdRequestFencesInit(&rf, &fence, 1));
-        cupvaCmd_t const *cmds[2]  = {&prog, &rf};
-        cupvaCmdStatus_t status[2] = {NULL, NULL};
-        double t0                  = nowMs();
-        CHECK(CupvaStreamSubmit(stream, cmds, status, 2, CUPVA_IN_ORDER, -1, -1));
-        bool ok;
-        CHECK(CupvaFenceWait(&fence, -1, &ok));
-        total += nowMs() - t0;
-        cupvaError_t sc = CUPVA_ERROR_NONE;
-        CupvaCheckCommandStatus(status[0], &sc);
-        if (sc != CUPVA_ERROR_NONE)
+        for (int32_t r = 0; r < R; r++)
         {
-            printf("step %d: VPU program error %d\n", t, (int)sc);
-            return 1;
+            cupvaFence_t fence;
+            cupvaCmd_t rf;
+            CHECK(CupvaFenceInit(&fence, sync));
+            CHECK(CupvaCmdRequestFencesInit(&rf, &fence, 1));
+            cupvaCmd_t const *cmds[2]  = {&prog, &rf};
+            cupvaCmdStatus_t status[2] = {NULL, NULL};
+            double t0                  = nowMs();
+            CHECK(CupvaStreamSubmit(stream, cmds, status, 2, CUPVA_IN_ORDER, -1, -1));
+            bool ok;
+            CHECK(CupvaFenceWait(&fence, -1, &ok));
+            runs[r]         = nowMs() - t0;
+            cupvaError_t sc = CUPVA_ERROR_NONE;
+            CupvaCheckCommandStatus(status[0], &sc);
+            if (sc != CUPVA_ERROR_NONE)
+            {
+                printf("step %d: VPU program error %d\n", t, (int)sc);
+                return 1;
+            }
+            CupvaCmdDestroy(&rf);
         }
+        qsort(runs, (size_t)R, sizeof(double), cmpDouble);
+        double med = runs[R / 2];
+        total += med;
         memcpy(&logits[t * VOCAB], lg_h, VOCAB * sizeof(float));
+        int32_t pm[PERF_N];
+        memcpy(pm, kv_h + KV_BYTES, sizeof(pm));
+        if (tf)
+        {
+            fprintf(tf, "%d,%.4f,%.4f,%.4f", t, build, med, runs[0]);
+            for (int32_t i = 0; i < PERF_N; i++)
+                fprintf(tf, ",%d", pm[i]);
+            fprintf(tf, "\n");
+        }
 
         /* append the new token: kv_h = [L][k|v][H*DH] */
         for (int32_t l = 0; l < N_LAYER; l++)
@@ -200,10 +247,19 @@ int main(int argc, char **argv)
                 v_h[(size_t)t * KV_ROW + l * D_MODEL + i]   = kv_h[(2 * l + 1) * D_MODEL + i];
             }
         CupvaCmdDestroy(&prog);
-        printf("step %2d done\n", t);
+        printf("step %2d  build %.3f ms  run %.3f ms (min %.3f)  vpu active %d cyc, waiting %d cyc", t, build, med,
+               runs[0], pm[0] + pm[1] + pm[2], pm[8]);
+        if (pm[PROF_BASE + PROF_GEMV])
+            printf("  | other %d quant %d gemv %d ln %d attn %d gelu %d", pm[PROF_BASE + PROF_OTHER],
+                   pm[PROF_BASE + PROF_QUANT], pm[PROF_BASE + PROF_GEMV], pm[PROF_BASE + PROF_LN],
+                   pm[PROF_BASE + PROF_ATTN], pm[PROF_BASE + PROF_GELU]);
+        printf("\n");
         fflush(stdout);
     }
-    printf("decoded %d tokens, %d weight tiles/step; host wall %.1f ms total (EMU: meaningless)\n", N, tiles, total);
+    printf("decoded %d tokens, %d weight tiles/step; run %.3f ms/token (median of %d), build %.3f ms/token\n", N,
+           tiles, total / N, R, totalBuild / N);
+    if (tf)
+        fclose(tf);
 
     FILE *f = fopen(oPath, "wb");
     fwrite(logits, sizeof(float), (size_t)N * VOCAB, f);

@@ -9,6 +9,7 @@ work/pva-solutions/
 
 # build trees and logs
 build_emu/
+build_l4t/
 *.log
 
 # generated models, compiler outputs, data and results (reproducible with the scripts)
