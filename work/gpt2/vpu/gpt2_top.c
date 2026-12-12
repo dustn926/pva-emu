@@ -1,17 +1,20 @@
-/* One TinyLM decode step on the VPU. Layouts: lmdec_params.h, weight packing and math mirror: prep.py.
+/* One GPT-2 small decode step on the VPU (d768 / 12 layers / 12 heads / vocab 50257), one program per token.
+ * Layouts: gpt2_params.h, weight packing and math mirror: prep.py.
  * INT8 weights (per-output-row scale), dynamic per-tensor INT8 activations, static per-layer INT8 KV cache.
- * GEMVs on the vector unit (outer product); LayerNorm / GELU / softmax / requant on the scalar unit. */
-#include "../lmdec_params.h"
+ * GEMVs on the vector unit (outer product); LayerNorm / GELU / softmax / requant on the scalar unit.
+ * Everything that does not fit the 3 x 128 KB VMEM is streamed: weights, per-layer LN params, KV cache tiles,
+ * and the logits (written out in LCH-float chunks while the LM head runs). */
+#include "../gpt2_params.h"
 
 #include <cupva_device.h>
 
 #include <cupva_device_debug.h> /* perfmon */
 
-/* section profiler (LMDEC_PROF=1, built as lmdec_prof): perfmon sample at every section switch */
-#ifndef LMDEC_PROF
-#define LMDEC_PROF 0
+/* section profiler (GPT2_PROF=1, built as gpt2_prof): perfmon sample at every section switch */
+#ifndef GPT2_PROF
+#define GPT2_PROF 0
 #endif
-#if LMDEC_PROF
+#if GPT2_PROF
 static PerfmonSample profLast;
 static int32_t profCur;
 static int32_t profAcc[PROF_N];
@@ -33,25 +36,28 @@ static void prof(int32_t next)
 #define PROF(x) ((void)0)
 #endif
 
+/* bank A (~80 KB): weight tiles, K tiles, params tiles */
 VMEM(A, int8_t, wTileVMEM, RDF_DOUBLE(int8_t, TM, W_ROWS) + PAD);
 VMEM(A, int8_t, ktTileVMEM, RDF_DOUBLE(int8_t, C_MAX, DH) + PAD);
-VMEM(B, int8_t, vTileVMEM, RDF_DOUBLE(int8_t, DH, C_MAX) + PAD);
-VMEM(B, float, logitsTileVMEM, RDF_DOUBLE(float, VOCAB, 1));
-VMEM(B, int8_t, kvTileVMEM, RDF_DOUBLE(int8_t, KV_OUT_BYTES, 1));
+VMEM(A, float, pTileVMEM, RDF_DOUBLE(float, D_MODEL, P_ROWS));
 VMEM(A, RasterDataFlowHandler, wDF);
 VMEM(A, RasterDataFlowHandler, ktDF);
+VMEM(A, RasterDataFlowHandler, pDF);
+/* bank B (~76 KB): V tiles, outputs, input embedding */
+VMEM(B, int8_t, vTileVMEM, RDF_DOUBLE(int8_t, DH, C_MAX) + PAD);
+VMEM(B, float, logitsTileVMEM, RDF_DOUBLE(float, LCH, 1));
+VMEM(B, int8_t, kvTileVMEM, RDF_SINGLE(int8_t, KV_OUT_BYTES, 1));
+VMEM(B, float, xTileVMEM, RDF_SINGLE(float, D_MODEL, 1));
 VMEM(B, RasterDataFlowHandler, vDF);
 VMEM(B, RasterDataFlowHandler, logitsDF);
 VMEM(B, RasterDataFlowHandler, kvDF);
+VMEM(B, RasterDataFlowHandler, xDF);
 
-VMEM(C, float, xIn, D_MODEL);                              /* embedding + position of the new token */
-VMEM(C, float, lnKvTileVMEM, RDF_SINGLE(float, D_MODEL, P_ROWS)); /* rows: LN gamma,beta x9; kScale[L] vScale[L] */
-VMEM(C, RasterDataFlowHandler, pDF);
-VMEM(C, int32_t, cacheLen);                                /* C = tokens already in the cache */
-
+/* bank C (~45 KB): working buffers */
+VMEM(C, int32_t, cacheLen);         /* C = tokens already in the cache */
 VMEM(C, float, hBuf, D_MODEL);      /* residual stream */
 VMEM(C, float, aBuf, D_MLP);        /* LN output / GELU output */
-VMEM(C, float, yBuf, 3 * D_MODEL);  /* GEMV outputs (qkv up to 768, fc1 uses aBuf) */
+VMEM(C, float, yBuf, 3 * D_MODEL);  /* GEMV outputs (qkv 2304, fc1 uses aBuf) */
 VMEM(C, int8_t, xq, D_MLP + VEC);   /* quantized GEMV input */
 VMEM(C, int32_t, acc, VEC);
 VMEM(C, int32_t, tmp, VEC);
@@ -129,14 +135,13 @@ static float rsqrt_f(float x)
     return y;
 }
 
-static float gelu_f(float x) /* exact-erf GELU, erf by Abramowitz-Stegun 7.1.26 (|err| < 1.5e-7) */
+static float gelu_f(float x) /* GPT-2 "gelu_new": 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) */
 {
-    float z  = x * 0.70710678f;
-    float az = z < 0.0f ? -z : z;
-    float t  = 1.0f / (1.0f + 0.3275911f * az);
-    float e  = 1.0f - t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f)))) *
-                         exp_neg(-az * az);
-    return 0.5f * x * (1.0f + (z < 0.0f ? -e : e));
+    float u  = 0.7978845608f * (x + 0.044715f * x * x * x);
+    float au = u < 0.0f ? -u : u;
+    float e  = exp_neg(-2.0f * au);
+    float t  = (1.0f - e) / (1.0f + e); /* tanh(|u|) */
+    return 0.5f * x * (1.0f + (u < 0.0f ? -t : t));
 }
 
 static int8_t sat8(float v)
@@ -179,13 +184,11 @@ struct Flow
     int32_t off, pitch;
 };
 
-/* y[M] = W x + b with x quantized here; consumes (M/32)*(K/256) tiles of the weight stream. */
-static void linear(Flow &w, const float *x, int32_t K, int32_t M, float *y)
+/* y[(s - s0) * 32 + j] for strips s0..s0+ns-1 of W x + b, x already quantized in xq with scale xs;
+ * consumes ns * (K/256) tiles of the weight stream. */
+static void strips(Flow &w, float xs, int32_t K, int32_t s0, int32_t ns, float *y)
 {
-    PROF(PROF_QUANT);
-    float xs = quant(x, K, xq);
-    PROF(PROF_GEMV);
-    for (int32_t s = 0; s < M / TM; s++)
+    for (int32_t s = 0; s < ns; s++)
     {
         for (int32_t c = 0; c < K / KCH; c++)
         {
@@ -206,6 +209,16 @@ static void linear(Flow &w, const float *x, int32_t K, int32_t M, float *y)
             w.off = cupvaRasterDataFlowGetOffset(wDF, w.off);
         }
     }
+    (void)s0;
+}
+
+/* y[M] = W x + b with x quantized here */
+static void linear(Flow &w, const float *x, int32_t K, int32_t M, float *y)
+{
+    PROF(PROF_QUANT);
+    float xs = quant(x, K, xq);
+    PROF(PROF_GEMV);
+    strips(w, xs, K, 0, M / TM, y);
     PROF(PROF_OTHER);
 }
 
@@ -213,7 +226,7 @@ CUPVA_VPU_MAIN()
 {
     PerfmonSample s0, s1;
     cupvaPerfmonTakeSample(s0);
-#if LMDEC_PROF
+#if GPT2_PROF
     for (int32_t i = 0; i < PROF_N; i++)
         profAcc[i] = 0;
     profCur = PROF_OTHER;
@@ -222,33 +235,36 @@ CUPVA_VPU_MAIN()
     Flow w  = {0, cupvaRasterDataFlowGetLinePitch(wDF)};
     Flow kt = {0, cupvaRasterDataFlowGetLinePitch(ktDF)};
     Flow vc = {0, cupvaRasterDataFlowGetLinePitch(vDF)};
-    int32_t C   = cacheLen;
-    int32_t len = C + 1; /* attend to the cache and the new token */
+    Flow pf = {0, cupvaRasterDataFlowGetLinePitch(pDF)};
+    Flow lo = {0, 0};
+    int32_t C     = cacheLen;
+    int32_t len   = C + 1; /* attend to the cache and the new token */
     int8_t *kvOut = kvTileVMEM;
-    /* parameters arrive by DMA (a large VMEM parameter array is rejected by the host API) */
-    cupvaRasterDataFlowTrig(pDF);
-    cupvaRasterDataFlowSync(pDF);
-    int32_t pp      = cupvaRasterDataFlowGetLinePitch(pDF);
-    const float *P  = lnKvTileVMEM;
-    const float *kS = P + 18 * pp;
-    const float *vS = kS + N_LAYER;
 
+    cupvaRasterDataFlowTrig(xDF);
+    cupvaRasterDataFlowTrig(pDF);
     cupvaRasterDataFlowTrig(wDF);
     cupvaRasterDataFlowTrig(ktDF);
     cupvaRasterDataFlowTrig(vDF);
-
-    linear(w, xIn, D_MODEL, D_MODEL, hBuf); /* input projection (the 1x1 conv) */
+    cupvaRasterDataFlowSync(xDF);
+    for (int32_t i = 0; i < D_MODEL; i++)
+        hBuf[i] = xTileVMEM[i];
 
     for (int32_t l = 0; l < N_LAYER; l++)
     {
+        cupvaRasterDataFlowSync(pDF);
+        cupvaRasterDataFlowTrig(pDF); /* next layer's params (the last trigger fetches ln_f) */
+        const float *P = &pTileVMEM[pf.off];
+        float kS = P[4 * pf.pitch], vS = P[4 * pf.pitch + 1];
+
         /* ---- attention */
         PROF(PROF_LN);
-        layernorm(hBuf, P + (4 * l) * pp, P + (4 * l + 1) * pp, aBuf);
+        layernorm(hBuf, P, P + pf.pitch, aBuf);
         PROF(PROF_OTHER);
         linear(w, aBuf, D_MODEL, 3 * D_MODEL, yBuf); /* [q | k | v], each [H][DH] */
         PROF(PROF_ATTN);
         float qs  = quant(yBuf, D_MODEL, qq);
-        float ikS = 1.0f / kS[l], ivS = 1.0f / vS[l];
+        float ikS = 1.0f / kS, ivS = 1.0f / vS;
         for (int32_t i = 0; i < D_MODEL; i++)
         {
             kq[i] = sat8(yBuf[D_MODEL + i] * ikS);
@@ -256,7 +272,7 @@ CUPVA_VPU_MAIN()
             kvOut[(2 * l) * D_MODEL + i]     = kq[i];
             kvOut[(2 * l + 1) * D_MODEL + i] = vq[i];
         }
-        float sScale = qs * kS[l] * 0.125f; /* 1/sqrt(64) */
+        float sScale = qs * kS * 0.125f; /* 1/sqrt(64) */
         for (int32_t hd = 0; hd < N_HEAD; hd++)
         {
             cupvaRasterDataFlowSync(ktDF);
@@ -283,7 +299,7 @@ CUPVA_VPU_MAIN()
             for (int32_t d = 0; d < DH; d++)
                 vT[C * vc.pitch + d] = vq[hd * DH + d]; /* new token = row C */
             gemv_outer(vT, vc.pitch, pBuf, len, DH, oBuf);
-            float k = vS[l] / (float)psum;
+            float k = vS / (float)psum;
             for (int32_t d = 0; d < DH; d++)
                 ctx[hd * DH + d] = (float)oBuf[d] * k;
 
@@ -297,7 +313,7 @@ CUPVA_VPU_MAIN()
 
         /* ---- MLP */
         PROF(PROF_LN);
-        layernorm(hBuf, P + (4 * l + 2) * pp, P + (4 * l + 3) * pp, aBuf);
+        layernorm(hBuf, P + 2 * pf.pitch, P + 3 * pf.pitch, aBuf);
         PROF(PROF_OTHER);
         linear(w, aBuf, D_MODEL, D_MLP, aBuf + 0); /* in place is fine: x is quantized before any output */
         PROF(PROF_GELU);
@@ -307,28 +323,47 @@ CUPVA_VPU_MAIN()
         linear(w, aBuf, D_MLP, D_MODEL, yBuf);
         for (int32_t i = 0; i < D_MODEL; i++)
             hBuf[i] += yBuf[i];
+        pf.off = cupvaRasterDataFlowGetOffset(pDF, pf.off);
     }
 
+    /* ---- final LN + LM head, logits streamed out LCH floats at a time */
+    cupvaRasterDataFlowSync(pDF);
+    const float *P = &pTileVMEM[pf.off];
     PROF(PROF_LN);
-    layernorm(hBuf, P + 16 * pp, P + 17 * pp, aBuf);
+    layernorm(hBuf, P, P + pf.pitch, aBuf);
+    PROF(PROF_QUANT);
+    float xs = quant(aBuf, D_MODEL, xq);
+    PROF(PROF_HEAD);
+    for (int32_t ch = 0; ch < VOCAB_PAD / LCH; ch++)
+    {
+        cupvaRasterDataFlowSync(logitsDF);
+        strips(w, xs, D_MODEL, ch * (LCH / TM), LCH / TM, &logitsTileVMEM[lo.off]);
+        cupvaRasterDataFlowTrig(logitsDF);
+        lo.off = cupvaRasterDataFlowGetOffset(logitsDF, lo.off);
+    }
     PROF(PROF_OTHER);
-    linear(w, aBuf, D_MODEL, VOCAB, logitsTileVMEM);
 
     int32_t *perf = (int32_t *)(kvOut + KV_BYTES);
     cupvaPerfmonTakeSample(s1);
     for (int32_t i = 0; i < PERF_N; i++)
         perf[i] = i < PERFMON_COUNT ? cupvaPerfmonReportRaw(s0, s1, (PerfmonCounters)i) : 0;
-#if LMDEC_PROF
+#if GPT2_PROF
     prof(PROF_OTHER);
     for (int32_t i = 0; i < PROF_N; i++)
         perf[PROF_BASE + i] = profAcc[i];
 #endif
 
-    cupvaRasterDataFlowSync(logitsDF);
-    cupvaRasterDataFlowTrig(logitsDF);
     cupvaRasterDataFlowSync(kvDF);
     cupvaRasterDataFlowTrig(kvDF);
     cupvaRasterDataFlowSync(logitsDF);
     cupvaRasterDataFlowSync(kvDF);
+    /* drain the weight stream's padding tiles: a dataflow must be complete when the program exits
+     * (else CUPVA_DATA_FLOW_ACTIVE_AFTER_VPU_EXIT); the final trigger past the end returns immediately */
+    for (int32_t i = W_TILES; i < W_TILES_PAD; i++)
+    {
+        cupvaRasterDataFlowSync(wDF);
+        cupvaRasterDataFlowTrig(wDF);
+    }
+    cupvaRasterDataFlowSync(wDF);
     return 0;
 }

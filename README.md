@@ -14,14 +14,14 @@ runtime, so VPU apps are cross-built in an x86 Docker image (Rosetta on Apple Si
 - `downloads/pva-sdk-2.10-local_2.10.1_all.deb` — SDK installer (public NVIDIA Artifactory, sha256 0838234…67a6;
   not in git). Also the source of the arm64 cuPVA 2.10 runtime that `work/orin.sh` deploys.
 - `work/orin.sh` — cross-build / deploy / run the VPU apps on the Orin.
-- `work/gemv`, `work/attn`, `work/lmdec` — hand-written VPU kernels (below). `work/dit` — ONNX-path models
-  (tiny DiT action expert, window TinyLM) run through PVA Solutions DLInference. `work/vision` — vision encoder
-  (Swin-T) on the same path.
+- `work/gemv`, `work/attn` — hand-written VPU kernel building blocks; `work/gpt2` — GPT-2 small (124M, pretrained)
+  KV-cache decode as one hand-written VPU program per token. `work/dit` — tiny DiT action expert run through PVA
+  Solutions DLInference (ONNX path). `work/vision` — vision encoder (Swin-T) on the same path.
 
 ## Usage
 ```bash
 docker build --platform linux/amd64 -t pva-sdk:2.10 .      # once
-work/orin.sh build                  # gemv attn lmdec -> work/<app>/build_l4t (PVA_BUILD_MODE=L4T, GEN2 = Orin)
+work/orin.sh build                  # gemv attn gpt2 -> work/<app>/build_l4t (PVA_BUILD_MODE=L4T, GEN2 = Orin)
 work/orin.sh deploy                 # runtime + binaries + check scripts -> jetson:~/data/pva-run/<app>
 work/orin.sh run gemv '$PY check.py gen 512 256 && ./gemv -w wt_s8.bin -x x_s8.bin -o y_s32.bin -M 512 -K 256 -r 200 && $PY check.py cmp 512'
 ```
@@ -57,7 +57,7 @@ work/orin.sh run gemv 'for mk in "512 256" "768 256" "256 1024" "1024 1024"; do 
 
 Orin PVA (2026-12-10, 30W): random full-range int8, M×K = 512×256, 768×256, 256×1024, 1024×1024 →
 **exact int32 match** with numpy. Best submit→fence 0.09 / 0.10 / 0.11 / 0.23 ms (includes the fixed
-submit cost, ≈0.09 ms). Not done: per-row requantization inside this kernel (done in `lmdec`).
+submit cost, ≈0.09 ms). Not done: per-row requantization inside this kernel (done in `gpt2`).
 
 ## Hand-written KV-cache decode attention VPU kernel (`work/attn/`)
 
@@ -91,98 +91,117 @@ Best submit→fence: 0.10 / 0.16 / 0.29 / 0.49 ms for C = 31 / 100 / 257 / 512 (
 The kernel adds essentially no error beyond INT8 quantization of q/K/V (contrast: the ONNX-compiled
 fused MHSA was 0.94–0.99 vs ORT INT8 depending on token count).
 
-## Full TinyLM KV-cache decode step on the VPU (`work/lmdec/`)
+## GPT-2 small KV-cache decode on the VPU (`work/gpt2/`)
 
-The whole decode step of the TinyLM (d256, 4 layers, 4×64 heads, MLP 1024, vocab 512; same weights as
-`tiny_lm.onnx`) as one VPU program per token, built from the GEMV and attention kernels above.
+The pretrained [GPT-2 small](https://huggingface.co/openai-community/gpt2) (124M: d768, 12 layers, 12 heads × 64,
+MLP 3072, vocab 50257, `gelu_new`): the whole decode step — 12 layers, final LayerNorm and the 50257-way LM head —
+as one VPU program per token on **one VPU**, built from the GEMV and attention kernels above. The host only adds the
+token + position embedding (one table lookup) and appends the new token's int8 k/v to the DRAM caches.
 
-- Quantization: INT8 weights with per-output-row scales, dynamic per-tensor INT8 activations (scale computed
-  on the VPU before every linear layer), static per-layer INT8 K/V cache scales (max |k|,|v| on calibration data).
-- Weight stream: every linear layer (inp, qkv, proj, fc1, fc2, head) is cut into tiles of 32 outputs × 256
-  inputs + 4 rows float scale + 4 rows float bias (`[264][32]` int8), 408 tiles = 3.45 MB per token, consumed in
-  order through one double-buffered RDF. K = 1024 (fc2) = 4 tiles accumulated.
-- Scalar unit: LayerNorm (own `rsqrt`), exact-erf GELU (A&S 7.1.26), softmax (own `exp`), requantization.
-- New token: its k/v are written into column/row C of the cache tiles in VMEM before attention, and returned
+Why hand-written: `pva-onnx-compiler` cannot express a KV-cache decode — token-axis `Concat` (cache ++ new k/v) is
+"not implemented", and activation × activation MatMuls (q·Kᵀ, P·V) only lower inside its fused self-attention
+(MHSA) pattern.
+
+```bash
+hf download openai-community/gpt2 model.safetensors tokenizer.json --local-dir <dir>   # weights are not in git
+cd work/gpt2
+python3 prep.py --weights <dir>/model.safetensors --tokenizer <dir>/tokenizer.json   # pack + references -> run/
+./run_orin_pva.sh                                   # build, deploy, decode 254 tokens on the Orin PVA, profile
+./run_orin_gpu.sh <dir>/model.safetensors <dir>/tokenizer.json                       # GPU baseline on the Orin
+cd run && python3 ../compare.py
+```
+
+Design (`gpt2_params.h`, `vpu/gpt2_top.c`, packing and numpy mirror in `prep.py`):
+- Quantization: INT8 weights with per-output-row scales, dynamic per-tensor INT8 activations (scale computed on
+  the VPU before every linear layer), static per-layer INT8 K/V cache scales (max |k|, |v| on `CALIB_TEXT`).
+- Weight stream: every linear layer (qkv, proj, fc1, fc2 × 12, LM head) is cut into tiles of 32 outputs × 256
+  inputs + 4 rows float scale + 4 rows float bias (`[264][32]` int8), consumed in order through one
+  double-buffered RDF: 15104 tiles = 127.6 MB per token.
+- GEN2 VMEM is 3 × 128 KB, so the per-layer LayerNorm params + KV scales (`[5][768]` tile per layer,
+  double-buffered), the input embedding, the K/V cache tiles (per layer and head) and the logits (131 chunks of
+  384 floats written while the LM head runs) are streamed too.
+- Scalar unit: LayerNorm (own `rsqrt`), `gelu_new` (tanh from the own `exp`), softmax (own `exp`, Q15
+  probabilities into the int GEMV), requantization.
+- New token: its k/v are written into column/row C of the cache tiles in VMEM before attention and returned
   (`kvOut`) so the host appends them to the DRAM caches (Kt column t, V row t) for the next step.
-- Host (`lmdec`): one program per token (the cache tile size changes), 6 RDFs: params, weights, Kt, V, logits, kvOut.
+- Host (`gpt2`): one program per token (the cache tile size changes), 7 RDFs; `-r R` submits each step R times
+  (idempotent) → median submit→fence; the VPU returns perfmon deltas. `gpt2_prof` adds a perfmon sample at
+  every section switch → VPU cycles per section (identical logits; time with `gpt2`).
+
+**Quantization needed one fix.** The scheme above as is: perplexity 33.9 → 138, top-1 vs FP32 0.32. An ablation in
+the numpy mirror pins it on one tensor: the LM-head input (ln_f output has outlier channels, |x| up to ≈290 vs a
+median channel max of ≈1.3; per-tensor INT8 of every other activation, the weights or the KV cache costs ≤ 1.4
+perplexity). Fix: SmoothQuant (α = 0.5) folded into ln_f γ/β and the head's input columns offline (exact in
+FP32, no kernel change) → mirror perplexity 34.98.
+
+Test text: `gpt2_model.EVAL_TEXT` (254 tokens, written for this), teacher forcing; FP32 reference =
+`gpt2_model.GPT2` (checked against transformers' `GPT2LMHeadModel`: same top-1 and perplexity).
+
+Results (Orin, 2026-12-12, `MODE_30W_16SM`, **PVA0 VPS capped at 512 MHz** by nvpmodel, VPU0; GPU max 612 MHz,
+torch 2.9.1+cu130, CUDA events over the 254-token decode, median of 20; PVA: submit→fence per token, median of 3,
+averaged over the 254 tokens):
+
+| | ms / token | perplexity (FP32 33.86) | top-1 = FP32 | top-5 overlap |
+|---|---|---|---|---|
+| **PVA, hand-written INT8 kernel (1 VPU)** | **85.7** (82.2 at t=0 → 89.3 at t=253) | **34.61** | 0.843 | 0.896 |
+| numpy mirror of the kernel's INT8 scheme | — | 34.98 | 0.850 | 0.889 |
+| GPU FP16, static KV cache, CUDA graph | **6.34** | 33.87 | 0.980 | — |
+| GPU FP32, static KV cache, CUDA graph | 8.17 | 33.86 | 1.000 | — |
+| GPU FP32 / FP16 eager (static cache) | 24.8 / 24.5 | 33.86 / 33.87 | | |
+| GPU transformers eager, FP32 / FP16 | 20.4 / 20.0 | 33.86 / 33.90 | | |
+
+- The PVA is **13.5×** slower than the GPU's best and 3.5× slower than eager PyTorch.
+- PVA vs the numpy mirror: top-1 0.94, centered logit cos 0.998 (the VPU computes in float32, the mirror in
+  float64; small differences flip some int8 roundings) — the PVA's perplexity is within the mirror's.
+- ≈43–47 M VPU cycles per token (≈84–92 ms at 512 MHz) → submit/launch overhead is negligible. DMA wait
+  ≈ 70 K cycles (0.17 %): **compute-bound**, weights streamed at ≈1.5 GB/s.
+
+VPU cycles per section (`gpt2_prof`), t = 0 → 253:
+
+| section | share | note |
+|---|---|---|
+| GEMV in the 12 layers (incl. chunk add + dequant) | 55 → 50 % | 85 M MACs; the `dvmaddhw` chain on one accumulator pair is latency-bound (≈3.3 MAC/cycle of 32 lanes) |
+| LM head (GEMV, 50304 × 768) | 25 → 23 % | 38.6 M MACs |
+| GELU (scalar `gelu_new`) | 13 → 12 % | 36 864 elements per token |
+| attention (scores, softmax, P·V) | 1 → 9 % | grows with cache length |
+| activation quantization | 5 % | scalar max + round |
+| LayerNorm / other | 1 % | |
 
 Gotchas found here:
-- `CupvaParameterSetValueArray` rejects a large array (18 KB of LN params) → deliver params by DMA (RDF tile).
+- `CupvaParameterSetValueArray` rejects a large array → deliver params and inputs by DMA (RDF tile).
 - RDF repeats a tile at most **256 times per dimension** (`CupvaCmdProgramCompileDataFlows`: "Valid tile
-  repetitions in second dimension range is [1, 256]") → the 408-tile weight stream is laid out as an 8-wide grid.
-- `rp.handler` must point to storage that is alive at `CompileDataFlows`.
-- `CupvaGetLastError(&msg)` gives the readable reason behind a bare error code.
+  repetitions in second dimension range is [1, 256]") → the weight stream is laid out as a 64-tile-wide grid.
+- A dataflow that still has tiles left when the program exits fails the command with
+  `CUPVA_DATA_FLOW_ACTIVE_AFTER_VPU_EXIT` (error 30) → the kernel drains the grid's 20 padding tiles.
+- `rp.handler` must point to storage that is alive at `CompileDataFlows`; `CupvaGetLastError(&msg)` gives the
+  readable reason behind a bare error code.
 
-```bash
-cd work/lmdec/run && python3 ../prep.py     # (Mac python with torch) wstream/params/emb + references
-../run_orin_pva.sh && python3 ../compare.py # cross-build, run 32 tokens on the Orin PVA, fetch, compare
-```
+Next steps: several independent accumulator chains in `gemv_outer` (GEMV-type work is ≈75 % of the cycles),
+vectorized GELU and quantization, both VPUs, and re-measuring at MAXN (VPS clock uncapped).
 
-Orin PVA, 32 tokens decoded autoregressively (cache grows 0→31, all K/V produced by the PVA itself),
-compared with the FP32 window model's logits at every position:
+## Two VPUs (`work/dual_vpu.sh`)
 
-| | cos(all) | cos(last) | top-1 agree | top-5 (last) |
+Orin has one PVA with **two VPUs**; every number above uses one (one cuPVA stream per process, and the compiled
+ONNX networks submit all their operators to the one stream they are given). `dit_runner` and `gpt2` take
+`PVA_VPU=0|1` (stream affinity; unset = `CUPVA_VPU_ANY`). `dual_vpu.sh` runs each job alone and as two concurrent
+processes (2026-12-11, `MODE_30W_16SM`; median per call while both run):
+
+| job | alone | two on VPU0 + VPU1 | two on the same VPU | throughput with both VPUs |
 |---|---|---|---|---|
-| PVA decode vs numpy mirror of the same int8 scheme | 0.9999 | 0.9999 | 1.00 | 4/5 |
-| **PVA decode vs FP32** | **0.9998** | **0.9999** | **1.00** | **5/5** |
-| [ref] ONNX-compiled window model (Orin PVA) vs FP32 | 0.9924 | 0.9968 | 0.81 | 5/5 |
+| Swin-T (ONNX path) | 57.95 ms | 59.31 / 59.32 ms (+2%) | 115.5 ms (2.0×) | **1.95×** |
+| tiny DiT step (ONNX path) | 3.706 ms | 4.648 / 4.651 ms (+25%) | 7.37 ms (2.0×) | **1.59×** |
+| Swin-T on VPU0 + DiT on VPU1 | 57.95 / 3.71 ms | 60.88 / 3.99 ms (+5% / +8%) | — | — |
 
-Per token: 3.34 M MACs and 3.45 MB of weights streamed.
-Not yet: both VPUs (one program uses one VPU), batching tokens, x/k/v by DMA instead of the host append.
+- The two VPUs are independent: the same VPU serializes (exactly 2×), different VPUs barely slow each other.
+  `CUPVA_VPU_ANY` streams from two processes land on different VPUs (DiT ANY+ANY 4.61 / 4.62 ms ≈ VPU0+VPU1).
+- The DiT loses 25% when both run: it is many short operators (~3.7 ms for a whole network), so per-operator
+  costs shared by the two VPUs — likely the PVA's command processing / host submit path, not measured directly —
+  weigh more than for Swin-T's long GEMMs.
+- This is throughput (two independent jobs), not latency of one job: splitting one network across both VPUs needs
+  per-layer synchronization between two streams and is not done. For a VLA it maps onto running the vision
+  encoder and the action expert on different VPUs at the same time.
 
-### GPU baseline for the same decode (`work/lmdec/gpu_baseline.py`)
-
-Same weights and 32-token input as the PVA run; logits checked against the FP32 window model.
-Variants: `kv_eager_{fp32,fp16}` (PyTorch KV-cache decode = what `lmdec` does on the PVA),
-`kv_graph_{fp32,fp16}` (each step one CUDA graph, static cache + mask: removes launch overhead, the fair
-best-GPU number for a 3.4M model), `window_eager_*` (recompute the 32-token window = the ONNX-path PVA model).
-Per-token time = CUDA-event time of a whole 32-token decode / 32, median of 100 runs.
-
-```bash
-work/lmdec/run_orin_gpu.sh            # copies 3 .py files to jetson:~/data/pva-gpu-baseline, uses ~/data/af-venv
-```
-
-Jetson AGX Orin, 2026-12-10, `MODE_30W_16SM` (GPU max 612 MHz), JetPack R39.2, torch 2.9.1+cu130,
-median ms/token (`run/gpu_baseline_orin.json`), all cos 1.00000 / top-1 1.00 vs FP32:
-
-| variant | FP32 | FP16 |
-|---|---|---|
-| KV cache, eager | 6.52 | 6.64 |
-| **KV cache, CUDA graph** | 1.33 | **0.96** |
-| window recompute, eager | 5.18 | 5.22 |
-
-Eager time is launch overhead (~50 kernels per token for a 3.4M model); CUDA graph is the fair GPU number.
-
-### PVA timing (`work/lmdec/run_orin_pva.sh`)
-
-- `lmdec -r R -t timing.csv`: each step's program is submitted R times (idempotent) → median submit→fence
-  time; the VPU also returns perfmon deltas for the whole step (appended to the kvOut tile).
-- `lmdec_prof`: same kernel with a perfmon sample at every section switch → VPU cycles per section
-  (≈8% sampling overhead, so time it with `lmdec`, not `lmdec_prof`).
-
-Results (2026-12-10, `MODE_30W_16SM`, **PVA0 VPS capped at 512 MHz** by nvpmodel; MAXN uncaps it, 50W = 704 MHz):
-
-- **4.13 ms/token** submit→fence (4.09 ms at t=0 → 4.18 ms at t=31), + 0.18 ms/token host program build
-  (create + `CompileDataFlows`, could be cached per cache length). 2.04–2.09 M VPU cycles/token = 4.08 ms at
-  512 MHz → launch overhead is < 0.1 ms.
-- VPU waits on DMA only ~1.3 K cycles/token: **compute-bound, not weight-bandwidth-bound**. Of the active
-  cycles, 43% issue instructions and 56% are decode stalls (register dependencies).
-- One VPU of one PVA; the GPU (CUDA graph, FP16) is **4.3× faster** at 0.96 ms/token in the same power mode.
-
-VPU cycles per section at t=31 (`lmdec_prof`):
-
-| section | cycles | share | note |
-|---|---|---|---|
-| GEMV (incl. chunk add + dequant) | 1.01 M | 48% | 3.34 M MACs → 3.3 MAC/cycle vs 32 lanes: the `dvmaddhw` chain on one accumulator pair is latency-bound (~9.6 cycles per reduction step) |
-| GELU (scalar exact erf) | 0.67 M | 32% | 4096 elements × ~164 cycles, scalar float |
-| activation quantization | 0.23 M | 11% | scalar max + round |
-| attention (scores, softmax, P·V) | 0.06–0.11 M | 3–5% | grows with cache length |
-| LayerNorm / other | 0.07 M | 3% | |
-
-Obvious next steps: several independent accumulator chains in `gemv_outer`, vectorized GELU (or a LUT /
-tanh form) and quantization, both VPUs, and re-measuring at MAXN (VPS clock uncapped).
-
-## ONNX path (`work/dit/`, `work/vision/`): vision encoder, tiny DiT and LM through PVA Solutions DLInference
+## ONNX path (`work/dit/`, `work/vision/`): vision encoder and tiny DiT through PVA Solutions DLInference
 
 How it works (checked in the generated code): `pva-onnx-compiler` (MLIR-based, **prebuilt x86 binary**, fetched by
 PVA Solutions' CMake) turns the INT8 QDQ ONNX graph into **host** LLVM IR that allocates cuPVA buffers and calls
@@ -205,7 +224,6 @@ median of 200; PVA = submit→fence of one `dit_runner` call incl. the DLInferen
 |---|---|---|---|---|---|
 | Swin-T vision encoder (224×224, 28M, 4.5 GMAC) | **57.8 ms** | **8.2 ms** | 16.3 ms | 31 ms | cos 0.976, top-1 same, top-5 4/5 (1 image) |
 | tiny DiT, 1 flow-matching step (N=32 tokens, 3.3M) | **3.71 ms** | **0.59 ms** | 1.06 ms | 5.6 ms | velocity cos 0.981 |
-| TinyLM window recompute (32 tokens) | 3.74 ms | — | — | 5.2 ms | cos 0.992, top-1 0.81 |
 
 - PVA outputs are **bit-identical** to the earlier EMU runs, so the EMU accuracy numbers below are silicon numbers.
 - Swin-T: the GPU (CUDA graph, FP16) is **7.0× faster**; the PVA is still 1.9× slower than eager PyTorch here
@@ -213,10 +231,9 @@ median of 200; PVA = submit→fence of one `dit_runner` call incl. the DLInferen
   QDQ vs FP32 cos 0.989), not on an ImageNet set.
 - DiT: the GPU (CUDA graph, FP16) is **6.3× faster** per step; a 10-step Euler action chunk is ≈37 ms on the PVA vs
   ≈5.9 ms on the GPU.
-- NVIDIA's prebuilt GEMM-based operators reach ≈28 GMAC/s (≈105 M MACs in 3.7 ms) vs ≈0.8 GMAC/s for the
-  hand-written GEMV decode (`lmdec`): the window LM recomputing 32 tokens per step (3.74 ms) is *faster* than the
-  hand-written one-token KV decode (4.13 ms), but less accurate (top-1 0.81 vs 1.00). The gap is the headroom of the
-  hand-written kernels.
+- NVIDIA's prebuilt GEMM-based operators reach ≈28 GMAC/s (DiT, ≈105 M MACs in 3.7 ms) to ≈78 GMAC/s (Swin-T)
+  vs ≈1.5 GMAC/s for the hand-written GPT-2 decode (124 M MACs in 85.7 ms, GEMV at batch 1) — the headroom of
+  the hand-written kernel.
 - GPU cos vs FP32: 1.00000 (FP32 and FP16).
 
 ### Vision encoder (`work/vision/`)
@@ -245,15 +262,3 @@ median of 200; PVA = submit→fence of one `dit_runner` call incl. the DLInferen
 - Accuracy (cos, PVA vs PyTorch FP32 on the 16×7 velocity; found on the EMU, identical on the Orin):
   N=25 tokens 0.38 (bad) · **N=32 tokens 0.98**. Probes: Conv/LN exact vs ORT INT8, MLP 0.995,
   attention is the deviating op (N=25 0.94, 32 0.99, 49 0.97, 64 0.94 vs ORT INT8) → use N = 32.
-
-### Tiny LM decoder (`make_lm.py`, `make_lm_kv.py`, `compare_lm.py`)
-- **Window mode works** (`tiny_lm`: d256, 4 layers, vocab 512, causal window N=32, 3.4M): recomputes all 32
-  positions per step. PVA vs PyTorch FP32: cos 0.992 (last token 0.997), last-token top-5 5/5
-  (ORT INT8: 0.991). Rule 6: the causal mask must be per-head `[1, h, N, N]` (Swin rel-pos-bias shape);
-  `[1, 1, N, N]` → "Unsupported bias shape for PVA MHSA".
-- **KV-cache decode does not compile** (`tiny_lm_kv*`, cache packed into the single input; fp32-verified
-  == window model to 1e-6). Blockers, in order: token-axis `Concat` (cache ++ new k/v) "not implemented";
-  `Transpose` of K outside the MHSA pattern unsupported; with both removed (host stores Kᵀ, no concat) the
-  activation×activation MatMuls (q·Kᵀ, P·V) still do not lower — attention exists only as the fused
-  self-attention (MHSA) pattern. → GEMV-shaped decode needs hand-written NVVPU kernels (cuPVA), not the
-  ONNX path.

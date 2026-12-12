@@ -25,6 +25,15 @@
         }                                                            \
     } while (0)
 
+/* PVA_VPU=0|1 pins the stream to that VPU (Orin's PVA has two); unset/other = CUPVA_VPU_ANY */
+static cupvaAffinityType_t vpu_from_env(void)
+{
+    const char *v = getenv("PVA_VPU");
+    if (v && !strcmp(v, "0")) return CUPVA_VPU0;
+    if (v && !strcmp(v, "1")) return CUPVA_VPU1;
+    return CUPVA_VPU_ANY;
+}
+
 static double now_ms(void)
 {
     struct timespec t;
@@ -95,7 +104,7 @@ int main(int argc, char **argv)
     cupvaSyncObj_t sync = NULL;
     cupvaStream_t stream = NULL;
     CHECK(CupvaSyncObjCreate(&sync, true, CUPVA_SIGNALER_WAITER, CUPVA_SYNC_YIELD));
-    CHECK(CupvaStreamCreate(&stream, CUPVA_PVA0, CUPVA_VPU_ANY));
+    CHECK(CupvaStreamCreate(&stream, CUPVA_PVA0, vpu_from_env()));
 
     PvaDLInferenceSubmitParams sp;
     sp.inTensors[0] = inT;

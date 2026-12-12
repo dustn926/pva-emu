@@ -4,7 +4,7 @@
 #   work/orin.sh runtime               cuPVA 2.10 runtime -> $HOST:~/data/pva-run/lib (once; deploy does it too)
 #   work/orin.sh deploy [app...]       cuPVA 2.10 runtime + binaries + check scripts -> $HOST:~/data/pva-run/<app>
 #   work/orin.sh run <app> '<cmd>'     run <cmd> on the Orin in ~/data/pva-run/<app> ($PY = Orin python with numpy)
-# apps: gemv attn lmdec (default: all). Env: HOST (default jetson), IMAGE (default pva-sdk:2.10).
+# apps: gemv attn gpt2 (default: all). Env: HOST (default jetson), IMAGE (default pva-sdk:2.10).
 # No root on the Orin: the runtime lives in ~/data/pva-run/lib (LD_LIBRARY_PATH; the Orin itself ships cuPVA
 # 2.9), VPU app authentication (allowlist) is off by default on JetPack, and the user is in the `video` group.
 set -euo pipefail
@@ -14,7 +14,7 @@ WORK=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$WORK/.." && pwd)
 R='data/pva-run'
 PY='~/data/af-venv/bin/python'
-ALL="gemv attn lmdec"
+ALL="gemv attn gpt2"
 
 cmd=${1:?usage: orin.sh build|deploy|run ...}
 shift
